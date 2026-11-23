@@ -4,6 +4,7 @@ import requests
 import datetime
 import numpy as np
 import warnings
+import shutil  # BUGFIX (Schmidt lab, 2026-10-24): see _backup_download_tool_available()
 
 
 from er3t.util.util import get_doy_tag, dtime_to_jday, jday_to_dtime, has_common_substring
@@ -512,6 +513,25 @@ def get_nsidc_file_list(
     print(f'Message [get_nsidc_file_list]: Found {len(nsidc_download_links)} granules')
     return nsidc_download_links
 
+
+
+
+def _backup_download_tool_available():
+    """
+    BUGFIX (Schmidt lab, 2026-10-24): download_laads_https/download_lance_https/
+    download_nsidc_https each fall back to running a backup shell command (wget)
+    via os.system() whenever the primary one (curl) produces a file that fails
+    final_file_check() -- but none of them ever checked that the backup tool is
+    actually installed first. On a machine without wget (e.g. a stock macOS
+    install, which ships curl but not wget), the backup attempt failed with an
+    easy-to-miss "sh: wget: command not found" on stderr, final_file_check()
+    unsurprisingly still failed afterward, and the download was reported as
+    fully failed -- looking exactly like a real second attempt was made and
+    also failed, when the backup command never actually ran at all.
+
+    Returns True iff 'wget' is found on PATH.
+    """
+    return shutil.which('wget') is not None
 
 
 def final_file_check(fname_local, data_format, verbose):
@@ -1356,6 +1376,7 @@ def download_laads_https(
     primary_commands = []
     backup_commands  = []
     fnames_local = []
+    fnames_to_download = [] # BUGFIX (Schmidt lab, 2026-10-23): parallel to primary_commands/backup_commands; fnames_local now holds ALL matched files (cached + queued) and is no longer safe to index in the run loop below
     for line in lines:
         filename = line.strip().split(',')[0]
 
@@ -1363,15 +1384,19 @@ def download_laads_https(
             fname_server = '%s/%s' % (fdir_server, filename)
             fname_local  = '%s/%s' % (fdir_out, filename)
             if os.path.isfile(fname_local) and final_file_check(fname_local, data_format=data_format, verbose=verbose):
-                print("Message [download_laads_https]: File {} already exists and looks good. Will not re-download this file.".format(fname_local))
+                if verbose:  # BUGFIX (Schmidt lab, 2026-10-24): this print and the "Total of..." one below were unconditional -- neither ever respected `verbose` at all, so fetch_granule(verbose=False) never actually silenced them
+                    print("Message [download_laads_https]: File {} already exists and looks good. Will not re-download this file.".format(fname_local))
                 exist_count += 1
+                fnames_local.append(fname_local) # BUGFIX (Schmidt lab, 2026-10-23): file is genuinely cached on disk, but was being silently left out of the returned list -- callers (incl. er3t-edu examples, L2a/l2_cam) could not tell a real cache hit from a failed download
             else:
                 fnames_local.append(fname_local)
+                fnames_to_download.append(fname_local) # BUGFIX (Schmidt lab, 2026-10-23): new list, see fnames_to_download init below
                 primary_command, backup_command = get_command_earthdata(fname_server, filename=filename, fdir_save=fdir_out, verbose=verbose)
                 primary_commands.append(primary_command)
                 backup_commands.append(backup_command)
 
-    print("Message [download_laads_https]: Total of {} will be downloaded. {} will be skipped as they already exist and work as advertised.".format(len(fnames_local), exist_count))
+    if verbose:
+        print("Message [download_laads_https]: Total of {} will be downloaded. {} will be skipped as they already exist and work as advertised.".format(len(fnames_to_download), exist_count))  # BUGFIX (Schmidt lab, 2026-10-24): was len(fnames_local), which (post 2026-10-23 bugfix above) now also counts the already-cached files, so this message falsely claimed N files would be downloaded even when 0 actually would be -- download loop below iterates fnames_to_download/primary_commands, so that is the right count to report here too
     #╰────────────────────────────────────────────────────────────────────────────╯#
 
 
@@ -1381,7 +1406,7 @@ def download_laads_https(
 
         for i in range(len(primary_commands)):
 
-            fname_local = fnames_local[i]
+            fname_local = fnames_to_download[i] # BUGFIX (Schmidt lab, 2026-10-23): was fnames_local[i], which now also holds cached files and is no longer index-aligned with primary_commands/backup_commands
 
             if verbose:
                 print('Message [download_laads_https]: Downloading %s ...' % fname_local)
@@ -1390,7 +1415,13 @@ def download_laads_https(
             # if primary command fails, execute backup command.
             # if that fails again, then delete the file and remove from list
             if not final_file_check(fname_local, data_format=data_format, verbose=verbose):
-                os.system(backup_commands[i])
+                # BUGFIX (Schmidt lab, 2026-10-24): skip the backup command (not
+                # just run it blindly) when its tool isn't installed -- see
+                # _backup_download_tool_available()'s docstring.
+                if _backup_download_tool_available():
+                    os.system(backup_commands[i])
+                else:
+                    print("Message [download_laads_https]: backup download tool 'wget' not found on PATH -- skipping backup attempt for {} (install it, e.g. `brew install wget` on macOS, to enable this fallback).".format(fname_local))
 
                 if not final_file_check(fname_local, data_format=data_format, verbose=verbose):
                     print("Message [download_laads_https]: Could not complete the download of or something is wrong with {}...deleting...".format(fname_local))
@@ -1481,6 +1512,7 @@ def download_lance_https(
     primary_commands = []
     backup_commands  = []
     fnames_local = []
+    fnames_to_download = [] # BUGFIX (Schmidt lab, 2026-10-23): parallel to primary_commands/backup_commands; fnames_local now holds ALL matched files (cached + queued) and is no longer safe to index in the run loop below
     for line in lines:
         filename = line.strip().split(',')[0]
 
@@ -1490,15 +1522,19 @@ def download_lance_https(
 
 
             if os.path.isfile(fname_local) and final_file_check(fname_local, data_format=data_format, verbose=verbose):
-                print("Message [download_lance_https]: File {} already exists and looks good. Will not re-download this file.".format(fname_local))
+                if verbose:  # BUGFIX (Schmidt lab, 2026-10-24): this print and the "Total of..." one below were unconditional -- neither ever respected `verbose` at all, so fetch_granule(verbose=False) never actually silenced them
+                    print("Message [download_lance_https]: File {} already exists and looks good. Will not re-download this file.".format(fname_local))
                 exist_count += 1
+                fnames_local.append(fname_local) # BUGFIX (Schmidt lab, 2026-10-23): file is genuinely cached on disk, but was being silently left out of the returned list -- callers (incl. er3t-edu examples, L2a/l2_cam) could not tell a real cache hit from a failed download
             else:
                 fnames_local.append(fname_local)
+                fnames_to_download.append(fname_local) # BUGFIX (Schmidt lab, 2026-10-23): new list, see fnames_to_download init below
                 primary_command, backup_command = get_command_earthdata(fname_server, filename=filename, fdir_save=fdir_out, primary_tool='curl', backup_tool='wget', verbose=verbose)
                 primary_commands.append(primary_command)
                 backup_commands.append('timeout 60 ' + backup_command) # force timeout for wget
 
-    print("Message [download_lance_https]: Total of {} will be downloaded. {} will be skipped as they already exist and work as advertised.".format(len(fnames_local), exist_count))
+    if verbose:
+        print("Message [download_lance_https]: Total of {} will be downloaded. {} will be skipped as they already exist and work as advertised.".format(len(fnames_to_download), exist_count))  # BUGFIX (Schmidt lab, 2026-10-24): was len(fnames_local), same regression as download_laads_https -- see that function's matching comment
     #╰────────────────────────────────────────────────────────────────────────────╯#
 
     # run/print command
@@ -1507,7 +1543,7 @@ def download_lance_https(
 
         for i in range(len(primary_commands)):
 
-            fname_local = fnames_local[i]
+            fname_local = fnames_to_download[i] # BUGFIX (Schmidt lab, 2026-10-23): was fnames_local[i], which now also holds cached files and is no longer index-aligned with primary_commands/backup_commands
 
             if verbose:
                 print('Message [download_lance_https]: Downloading %s ...' % fname_local)
@@ -1516,7 +1552,13 @@ def download_lance_https(
             # if primary command fails, execute backup command.
             # if that fails again, then delete the file and remove from list
             if not final_file_check(fname_local, data_format=data_format, verbose=verbose):
-                os.system(backup_commands[i])
+                # BUGFIX (Schmidt lab, 2026-10-24): skip the backup command (not
+                # just run it blindly) when its tool isn't installed -- see
+                # _backup_download_tool_available()'s docstring.
+                if _backup_download_tool_available():
+                    os.system(backup_commands[i])
+                else:
+                    print("Message [download_lance_https]: backup download tool 'wget' not found on PATH -- skipping backup attempt for {} (install it, e.g. `brew install wget` on macOS, to enable this fallback).".format(fname_local))
 
                 if not final_file_check(fname_local, data_format=data_format, verbose=verbose):
                     print("Message [download_lance_https]: Could not complete the download of or something is wrong with {}...deleting...".format(fname_local))
@@ -1597,6 +1639,7 @@ def download_nsidc_https(
     primary_commands = []
     backup_commands  = []
     fnames_local = []
+    fnames_to_download = [] # BUGFIX (Schmidt lab, 2026-10-23): parallel to primary_commands/backup_commands; fnames_local now holds ALL matched files (cached + queued) and is no longer safe to index in the run loop below
     for fname_server in files:
         filename = os.path.basename(fname_server)
         if data_format is not None:
@@ -1607,15 +1650,19 @@ def download_nsidc_https(
 
             fname_local  = '%s/%s' % (fdir_out, filename)
             if os.path.isfile(fname_local) and final_file_check(fname_local, data_format=data_format, verbose=verbose):
-                print("Message [download_nsidc_https]: File {} already exists and looks good. Will not re-download this file.".format(fname_local))
+                if verbose:  # BUGFIX (Schmidt lab, 2026-10-24): this print and the "Total of..." one below were unconditional -- neither ever respected `verbose` at all, so fetch_granule(verbose=False) never actually silenced them
+                    print("Message [download_nsidc_https]: File {} already exists and looks good. Will not re-download this file.".format(fname_local))
                 exist_count += 1
+                fnames_local.append(fname_local) # BUGFIX (Schmidt lab, 2026-10-23): file is genuinely cached on disk, but was being silently left out of the returned list -- callers (incl. er3t-edu examples, L2a/l2_cam) could not tell a real cache hit from a failed download
             else:
                 fnames_local.append(fname_local)
+                fnames_to_download.append(fname_local) # BUGFIX (Schmidt lab, 2026-10-23): new list, see fnames_to_download init below
                 primary_command, backup_command = get_command_earthdata(fname_server, filename=filename, fdir_save=fdir_out, verbose=verbose)
                 primary_commands.append(primary_command)
                 backup_commands.append(backup_command)
 
-    print("Message [download_nsidc_https]: Total of {} will be downloaded. {} will be skipped as they already exist and work as advertised.".format(len(fnames_local), exist_count))
+    if verbose:
+        print("Message [download_nsidc_https]: Total of {} will be downloaded. {} will be skipped as they already exist and work as advertised.".format(len(fnames_to_download), exist_count))  # BUGFIX (Schmidt lab, 2026-10-24): was len(fnames_local), same regression as download_laads_https -- see that function's matching comment
     #\----------------------------------------------------------------------------/#
 
     # run/print command
@@ -1623,7 +1670,7 @@ def download_nsidc_https(
     if run:
         for i in range(len(primary_commands)):
 
-            fname_local = fnames_local[i]
+            fname_local = fnames_to_download[i] # BUGFIX (Schmidt lab, 2026-10-23): was fnames_local[i], which now also holds cached files and is no longer index-aligned with primary_commands/backup_commands
 
             if verbose:
                 print('Message [download_nsidc_https]: Downloading %s ...' % fname_local)
@@ -1632,7 +1679,13 @@ def download_nsidc_https(
             # if primary command fails, execute backup command.
             # if that fails again, then delete the file and remove from list
             if not final_file_check(fname_local, data_format=data_format, verbose=verbose):
-                os.system(backup_commands[i])
+                # BUGFIX (Schmidt lab, 2026-10-24): skip the backup command (not
+                # just run it blindly) when its tool isn't installed -- see
+                # _backup_download_tool_available()'s docstring.
+                if _backup_download_tool_available():
+                    os.system(backup_commands[i])
+                else:
+                    print("Message [download_nsidc_https]: backup download tool 'wget' not found on PATH -- skipping backup attempt for {} (install it, e.g. `brew install wget` on macOS, to enable this fallback).".format(fname_local))
 
                 if not final_file_check(fname_local, data_format=data_format, verbose=verbose):
                     print("Message [download_nsidc_https]: Could not complete the download of or something is wrong with {}...deleting...".format(fname_local))
